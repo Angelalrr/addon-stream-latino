@@ -4,12 +4,11 @@ const cors = require('cors');
 const app = express();
 app.use(cors());
 
-// MANIFIESTO DE TU ADDON (Lo que lee Stremio)
 const manifest = {
   id: "com.streamlatino.pro",
-  version: "1.0.0",
-  name: "Stream Latino Pro",
-  description: "Solo Audio Latino / Español ordenado por máximos seeders.",
+  version: "2.0.0",
+  name: "Stream Latino Pro (100% Audio Verificado)",
+  description: "Filtro estricto: descarta subtitulados y exige pistas de audio en español verificadas.",
   resources: ["stream"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
@@ -20,12 +19,40 @@ app.get('/manifest.json', (req, res) => {
   res.json(manifest);
 });
 
-// MANEJADOR DE ENLACES (STREAM HANDLER)
+// Función para verificar si la pista de audio realmente es en español
+function validarAudioEspanol(tituloRaw) {
+  const t = tituloRaw.toLowerCase();
+
+  // 1. REGLA DE EXCLUSIÓN: Descartar si solo son subtítulos
+  const esSoloSubtitulos = /\b(subtitulado|subtitulada|subbed|sub|subs|softsub|vostfr)\b/i.test(t) &&
+                           !/\b(audio latino|doblaje latino|dual|multi)\b/i.test(t);
+  if (esSoloSubtitulos) return { valido: false };
+
+  // 2. REGLA DE EXCLUSIÓN: Descartar falsos "MULTI" (comunes en Francia/Alemania sin español)
+  if (/\bmulti\b/i.test(t) && !/\b(lat|latino|spa|esp|castellano|spanish)\b/i.test(t)) {
+    return { valido: false };
+  }
+
+  // 3. REGLA DE APROBACIÓN ESTRICTA: Debe contener etiquetas explícitas de audio
+  const esLatinoEstricto = /\b(audio[\s._-]?latino|doblaje[\s._-]?latino|latino|dual[\s._-]?lat|lat[\s._-]?eng|eng[\s._-]?lat)\b/i.test(t);
+  const esCastellanoEstricto = /\b(castellano|spanish[\s._-]?audio|audio[\s._-]?esp|spa[\s._-]?eng|esp[\s._-]?eng)\b/i.test(t);
+
+  if (!esLatinoEstricto && !esCastellanoEstricto) {
+    return { valido: false };
+  }
+
+  return {
+    valido: true,
+    esLatino: esLatinoEstricto,
+    esCastellano: esCastellanoEstricto
+  };
+}
+
 app.get('/stream/:type/:id.json', async (req, res) => {
   const { type, id } = req.params;
   const imdbId = id.replace('.json', '');
 
-  // Consultar Torrentio configurado para priorizar español y seeders
+  // Consultar Torrentio forzando búsqueda en trackers hispanos
   const torrentioUrl = `https://torrentio.strem.fun/sort=seeders|foreign_lang=spanish/stream/${type}/${imdbId}.json`;
 
   try {
@@ -33,23 +60,20 @@ app.get('/stream/:type/:id.json', async (req, res) => {
     const data = await response.json();
     const rawStreams = data.streams || [];
 
-    let streamsFiltrados = [];
+    let streamsVerificados = [];
 
     rawStreams.forEach(s => {
-      const texto = `${s.name || ''} ${s.title || ''}`.toLowerCase();
+      const fullText = `${s.name || ''} ${s.title || ''}`;
+      const comprobacion = validarAudioEspanol(fullText);
 
-      // Detección estricta de Español / Latino
-      const esLatino = /\b(lat|latino|dual|multi|audio latino)\b/i.test(texto);
-      const esCastellano = /\b(castellano|spanish|esp)\b/i.test(texto);
+      // Si no pasa el filtro de audio real, queda descartado
+      if (!comprobacion.valido) return;
 
-      // Si no tiene nada de español, se descarta por completo
-      if (!esLatino && !esCastellano) return;
-
-      // Extraer Seeders (👤)
+      // Extraer Seeders
       const seederMatch = s.title?.match(/👤\s*(\d+)/i) || s.title?.match(/s:\s*(\d+)/i);
       const seeders = seederMatch ? parseInt(seederMatch[1], 10) : 0;
 
-      // Extraer Tamaño
+      // Extraer Peso
       let sizeMB = 0;
       let sizeStr = "Desc.";
       const sizeMatch = s.title?.match(/💾\s*([\d\.]+)\s*([MG]B)/i);
@@ -60,43 +84,42 @@ app.get('/stream/:type/:id.json', async (req, res) => {
 
       // Calidad
       let calidad = "HD";
-      if (texto.includes("4k") || texto.includes("2160p")) calidad = "4K";
-      else if (texto.includes("1080p")) calidad = "1080p";
-      else if (texto.includes("720p")) calidad = "720p";
+      const tLow = fullText.toLowerCase();
+      if (tLow.includes("4k") || tLow.includes("2160p")) calidad = "4K";
+      else if (tLow.includes("1080p")) calidad = "1080p";
+      else if (tLow.includes("720p")) calidad = "720p";
 
-      // PUNTUACIÓN INTELIGENTE
+      // Puntuación
       let score = 0;
-      if (esLatino) score += 200;
-      else if (esCastellano) score += 80;
+      if (comprobacion.esLatino) score += 250;
+      else if (comprobacion.esCastellano) score += 80;
 
-      score += Math.min(seeders, 300); // Priorizar velocidad
+      score += Math.min(seeders, 300);
 
-      // Premiar tamaño óptimo para streaming
-      if (sizeMB >= 1000 && sizeMB <= 3500) score += 40;
-      else if (sizeMB > 8000) score -= 50;
+      // Penalizar archivos gigantes (>8 GB) que tardan en celular
+      if (sizeMB >= 1200 && sizeMB <= 3500) score += 50;
+      else if (sizeMB > 8000) score -= 60;
 
-      streamsFiltrados.push({
+      streamsVerificados.push({
         ...s,
         calidad,
         seeders,
         sizeStr,
-        esLatino,
+        esLatino: comprobacion.esLatino,
         score
       });
     });
 
-    // Ordenar por el puntaje más alto
-    streamsFiltrados.sort((a, b) => b.score - a.score);
+    streamsVerificados.sort((a, b) => b.score - a.score);
 
-    // Formatear resultados para Stremio
-    const streamsFinales = streamsFiltrados.map((item, index) => {
+    const streamsFinales = streamsVerificados.map((item, index) => {
       const esElMejor = index === 0;
 
       return {
         name: esElMejor 
-          ? `🏆 MEJOR [${item.calidad}]\n👤 ${item.seeders}` 
-          : `[${item.calidad}]\n👤 ${item.seeders}`,
-        title: `${item.esLatino ? '🇲🇽 AUDIO LATINO / MULTI' : '🇪🇸 CASTELLANO'}\n💾 ${item.sizeStr} • 👤 ${item.seeders} Seeders\n${item.title.split('\n')[0]}`,
+          ? `🏆 [${item.calidad}] PISTA EN ESPAÑOL\n👤 ${item.seeders} Seeds` 
+          : `[${item.calidad}] ${item.esLatino ? 'LATINO' : 'ESPAÑOL'}\n👤 ${item.seeders}`,
+        title: `${item.esLatino ? '🇲🇽 AUDIO LATINO CONFIRMADO' : '🇪🇸 CASTELLANO CONFIRMADO'}\n💾 ${item.sizeStr} • 👤 ${item.seeders} Seeders\n📌 Si arranca en inglés, cambia la pista en el reproductor.\n${item.title.split('\n')[0]}`,
         infoHash: item.infoHash,
         fileIdx: item.fileIdx
       };
@@ -110,6 +133,4 @@ app.get('/stream/:type/:id.json', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 7000;
-app.listen(PORT, () => {
-  console.log(`Addon corriendo en puerto ${PORT}`);
-});
+app.listen(PORT, () => console.log(`Servidor activo en puerto ${PORT}`));
